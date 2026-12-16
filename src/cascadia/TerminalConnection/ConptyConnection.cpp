@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "ConptyConnection.h"
+#include "SessionManager.h"
 
 #include <conpty-static.h>
 #include <winmeta.h>
@@ -11,6 +12,15 @@
 #include "../../types/inc/utils.hpp"
 
 #include "ConptyConnection.g.cpp"
+
+// Forward declaration of PseudoConsole structure from winconpty
+// to access internal handles without including the full header
+typedef struct _PseudoConsole
+{
+    HANDLE hSignal;
+    HANDLE hPtyReference;
+    HANDLE hConPtyProcess;
+} PseudoConsole;
 
 using namespace ::Microsoft::Console;
 
@@ -475,8 +485,15 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         LOG_IF_FAILED(SetThreadDescription(_hOutputThread.get(), L"ConptyConnection Output Thread"));
 
+        // Phase 2.5: Register this connection with SessionManager
+        SessionManager::RegisterConnection(get_strong());
+
         // Terminal Dashboard Integration: Notify service of new session
-        _NotifyTerminalDashboard();
+        // Only notify for fresh connections, not handoffs from defterm
+        if (_startupInfo.title.empty())
+        {
+            _NotifyTerminalDashboard();
+        }
 
         _transitionToState(ConnectionState::Connected);
     }
@@ -677,6 +694,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     try
     {
         _transitionToState(ConnectionState::Closing);
+
+        // Phase 2.5: Unregister this connection from SessionManager
+        SessionManager::UnregisterConnection(get_strong());
 
         // This will signal ConPTY to send out a CTRL_CLOSE_EVENT to all attached clients.
         // Once they're all disconnected it'll close its half of the pipes.
@@ -912,30 +932,75 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     //     uint64_t pipeHandle (duplicated to service, 0 if failed)
     //     wchar_t commandline[] (null-terminated UTF-16)
     // Arguments:
-    // - None (uses member variables: _piClient, _sessionId, _commandline, _hPC, _pipe)
-    void ConptyConnection::_NotifyTerminalDashboard() noexcept
+    // - retry: If true, retry connection with exponential backoff (used for RESEND_ALL)
+    void ConptyConnection::_NotifyTerminalDashboard(bool retry) noexcept
     try
     {
-        // Only notify for fresh connections, not handoffs from defterm
-        if (_startupInfo.title.size() > 0)
-        {
-            // This is a handoff connection - skip notification
-            return;
-        }
+        // When retrying (RESEND_ALL), the service may be starting up but not fully ready yet.
+        // Use exponential backoff: 100ms, 200ms, 400ms, 800ms, 1600ms (total ~3.1s)
+        // Service has a 2s delay between sending RESEND_ALL and creating the notification pipe,
+        // so we need to retry for at least 2+ seconds to ensure the pipe exists
+        const int maxAttempts = retry ? 6 : 1;
+        int delayMs = 100;
 
-        // Open pipe with short timeout - fail fast if service not running
-        wil::unique_hfile pipe{ CreateFileW(
-            L"\\\\.\\pipe\\TerminalDashboard",
-            GENERIC_WRITE,
-            0,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr) };
+        wil::unique_hfile pipe;
+
+        for (int attempt = 0; attempt < maxAttempts; ++attempt)
+        {
+            if (attempt > 0)
+            {
+                Sleep(delayMs);
+                delayMs *= 2;
+            }
+
+            pipe.reset(CreateFileW(
+                L"\\\\.\\pipe\\TerminalDashboard",
+                GENERIC_WRITE,
+                0,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr));
+
+            if (pipe)
+            {
+                break; // Success
+            }
+
+            const auto error = GetLastError();
+
+            // If service not running (ERROR_FILE_NOT_FOUND) and not retrying, exit early
+            // When retrying (RESEND_ALL), continue to handle service startup race conditions
+            if (error == ERROR_FILE_NOT_FOUND && !retry)
+            {
+                TraceLoggingWrite(
+                    g_hTerminalConnectionProvider,
+                    "ConptyConnection_NotifyTerminalDashboard_ServiceNotRunning",
+                    TraceLoggingLevel(WINEVENT_LEVEL_VERBOSE));
+                return;
+            }
+
+            // For errors during retry, log and continue retrying
+            if (retry && attempt < maxAttempts - 1)
+            {
+                TraceLoggingWrite(
+                    g_hTerminalConnectionProvider,
+                    "ConptyConnection_NotifyTerminalDashboard_RetryAttempt",
+                    TraceLoggingUInt32(attempt + 1, "Attempt"),
+                    TraceLoggingUInt32(error, "Error"),
+                    TraceLoggingLevel(WINEVENT_LEVEL_INFO));
+            }
+        }
 
         if (!pipe)
         {
-            // Service not running - this is expected and normal
+            // All retry attempts exhausted
+            const auto error = GetLastError();
+            TraceLoggingWrite(
+                g_hTerminalConnectionProvider,
+                "ConptyConnection_NotifyTerminalDashboard_AllRetriesFailed",
+                TraceLoggingUInt32(error, "Error"),
+                TraceLoggingLevel(WINEVENT_LEVEL_WARNING));
             return;
         }
 
@@ -947,6 +1012,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         ULONG servicePid = 0;
         if (GetNamedPipeServerProcessId(pipe.get(), &servicePid))
         {
+            TraceLoggingWrite(
+                g_hTerminalConnectionProvider,
+                "ConptyConnection_Phase2_ServicePidDiscovered",
+                TraceLoggingUInt32(servicePid, "ServicePid"),
+                TraceLoggingLevel(WINEVENT_LEVEL_INFO));
+
             // Open service process for handle duplication
             wil::unique_handle hServiceProcess{ OpenProcess(
                 PROCESS_DUP_HANDLE,
@@ -955,18 +1026,49 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
             if (hServiceProcess)
             {
-                // Duplicate ConPTY handle to service process
-                HANDLE hDupConPTY = nullptr;
-                if (DuplicateHandle(
-                        GetCurrentProcess(),
-                        _hPC.get(),
-                        hServiceProcess.get(),
-                        &hDupConPTY,
-                        0,
-                        FALSE,
-                        DUPLICATE_SAME_ACCESS))
+                TraceLoggingWrite(
+                    g_hTerminalConnectionProvider,
+                    "ConptyConnection_Phase2_ServiceProcessOpened",
+                    TraceLoggingLevel(WINEVENT_LEVEL_INFO));
+
+                // Cast HPCON to PseudoConsole structure to get underlying handles
+                auto* pPseudoConsole = reinterpret_cast<PseudoConsole*>(_hPC.get());
+                if (pPseudoConsole && pPseudoConsole->hSignal)
                 {
-                    dupConPtyHandle = reinterpret_cast<uint64_t>(hDupConPTY);
+                    // Duplicate the signal handle (the primary control handle)
+                    HANDLE hDupSignal = nullptr;
+                    if (DuplicateHandle(
+                            GetCurrentProcess(),
+                            pPseudoConsole->hSignal,
+                            hServiceProcess.get(),
+                            &hDupSignal,
+                            0,
+                            FALSE,
+                            DUPLICATE_SAME_ACCESS))
+                    {
+                        dupConPtyHandle = reinterpret_cast<uint64_t>(hDupSignal);
+
+                        TraceLoggingWrite(
+                            g_hTerminalConnectionProvider,
+                            "ConptyConnection_Phase2_ConPtyHandleDuplicated",
+                            TraceLoggingUInt64(dupConPtyHandle, "Handle"),
+                            TraceLoggingLevel(WINEVENT_LEVEL_INFO));
+                    }
+                    else
+                    {
+                        TraceLoggingWrite(
+                            g_hTerminalConnectionProvider,
+                            "ConptyConnection_Phase2_ConPtyDuplicationFailed",
+                            TraceLoggingUInt32(GetLastError(), "Error"),
+                            TraceLoggingLevel(WINEVENT_LEVEL_WARNING));
+                    }
+                }
+                else
+                {
+                    TraceLoggingWrite(
+                        g_hTerminalConnectionProvider,
+                        "ConptyConnection_Phase2_UnpackFailed",
+                        TraceLoggingLevel(WINEVENT_LEVEL_WARNING));
                 }
 
                 // Duplicate pipe handle to service process
@@ -981,8 +1083,39 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
                         DUPLICATE_SAME_ACCESS))
                 {
                     dupPipeHandle = reinterpret_cast<uint64_t>(hDupPipe);
+
+                    TraceLoggingWrite(
+                        g_hTerminalConnectionProvider,
+                        "ConptyConnection_Phase2_PipeHandleDuplicated",
+                        TraceLoggingUInt64(dupPipeHandle, "Handle"),
+                        TraceLoggingLevel(WINEVENT_LEVEL_INFO));
+                }
+                else
+                {
+                    TraceLoggingWrite(
+                        g_hTerminalConnectionProvider,
+                        "ConptyConnection_Phase2_PipeDuplicationFailed",
+                        TraceLoggingUInt32(GetLastError(), "Error"),
+                        TraceLoggingLevel(WINEVENT_LEVEL_WARNING));
                 }
             }
+            else
+            {
+                TraceLoggingWrite(
+                    g_hTerminalConnectionProvider,
+                    "ConptyConnection_Phase2_OpenProcessFailed",
+                    TraceLoggingUInt32(GetLastError(), "Error"),
+                    TraceLoggingUInt32(servicePid, "ServicePid"),
+                    TraceLoggingLevel(WINEVENT_LEVEL_WARNING));
+            }
+        }
+        else
+        {
+            TraceLoggingWrite(
+                g_hTerminalConnectionProvider,
+                "ConptyConnection_Phase2_GetPidFailed",
+                TraceLoggingUInt32(GetLastError(), "Error"),
+                TraceLoggingLevel(WINEVENT_LEVEL_WARNING));
         }
 
         // Build notification message (Phase 2 format)
@@ -1028,4 +1161,21 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         // Note: If handle duplication failed, handles will be 0 in message
     }
     CATCH_LOG(); // Log failures but don't propagate exceptions
+
+    // Method Description:
+    // - Phase 2.5: Resends the Terminal Dashboard notification for this session
+    // - Called by SessionManager when service requests RESEND_ALL
+    // Arguments:
+    // - None (uses existing session state)
+    void ConptyConnection::ResendNotification() noexcept
+    {
+        TraceLoggingWrite(
+            g_hTerminalConnectionProvider,
+            "ConptyConnection_ResendNotification",
+            TraceLoggingGuid(_sessionId, "SessionId"),
+            TraceLoggingLevel(WINEVENT_LEVEL_INFO));
+
+        // Use retry=true for RESEND_ALL to handle service startup race conditions
+        _NotifyTerminalDashboard(true);
+    }
 }

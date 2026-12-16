@@ -53,6 +53,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
                                                                          const winrt::guid& guid,
                                                                          const winrt::guid& profileGuid);
 
+        // Phase 2.5: Resend notification to Terminal Dashboard Service
+        void ResendNotification() noexcept;
+
         til::event<TerminalOutputHandler> TerminalOutput;
 
     private:
@@ -64,7 +67,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         void _indicateExitWithStatus(unsigned int status) noexcept;
         static std::wstring _formatStatus(uint32_t status);
         void _LastConPtyClientDisconnected() noexcept;
-        void _NotifyTerminalDashboard() noexcept;
+        void _NotifyTerminalDashboard(bool retry = false) noexcept;
 
         til::CoordType _rows = 120;
         til::CoordType _cols = 30;
