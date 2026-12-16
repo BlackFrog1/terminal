@@ -1,0 +1,84 @@
+# Terminal Dashboard Notification Test Listener
+# Listens on \\.\pipe\TerminalDashboard for session creation notifications from forked Windows Terminal
+
+Write-Host "Terminal Dashboard Notification Test Listener" -ForegroundColor Cyan
+Write-Host "=============================================" -ForegroundColor Cyan
+Write-Host ""
+Write-Host "Creating named pipe: \\.\pipe\TerminalDashboard" -ForegroundColor Yellow
+
+try {
+    $pipe = New-Object System.IO.Pipes.NamedPipeServerStream(
+        "TerminalDashboard",
+        [System.IO.Pipes.PipeDirection]::In,
+        1,
+        [System.IO.Pipes.PipeTransmissionMode]::Message,
+        [System.IO.Pipes.PipeOptions]::None)
+
+    Write-Host "Pipe created successfully!" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Waiting for Windows Terminal to connect..." -ForegroundColor Yellow
+    Write-Host "(Launch WindowsTerminal.exe from bin\x64\Debug\)" -ForegroundColor Gray
+    Write-Host ""
+
+    $pipe.WaitForConnection()
+
+    Write-Host "Connection received! Reading notification..." -ForegroundColor Green
+    Write-Host ""
+
+    $reader = New-Object System.IO.BinaryReader($pipe)
+
+    # Read version
+    $version = $reader.ReadUInt32()
+    Write-Host "  Protocol Version: $version" -ForegroundColor White
+
+    # Read PID
+    $pid = $reader.ReadUInt32()
+    Write-Host "  Process ID:       $pid" -ForegroundColor White
+
+    # Read session GUID
+    $guidBytes = $reader.ReadBytes(16)
+    $sessionId = [Guid]::new($guidBytes)
+    Write-Host "  Session ID:       $sessionId" -ForegroundColor White
+
+    # Read commandline length
+    $cmdLen = $reader.ReadUInt32()
+    Write-Host "  Commandline Len:  $cmdLen chars" -ForegroundColor White
+
+    # Read commandline string (UTF-16LE)
+    $cmdBytes = $reader.ReadBytes($cmdLen * 2)
+    $cmdline = [System.Text.Encoding]::Unicode.GetString($cmdBytes).TrimEnd("`0")
+    Write-Host "  Commandline:      $cmdline" -ForegroundColor White
+
+    Write-Host ""
+    Write-Host "✓ Notification received successfully!" -ForegroundColor Green
+
+    # Verify process exists
+    try {
+        $process = Get-Process -Id $pid -ErrorAction Stop
+        Write-Host ""
+        Write-Host "Process verification:" -ForegroundColor Cyan
+        Write-Host "  Name:             $($process.ProcessName)" -ForegroundColor White
+        Write-Host "  Path:             $($process.Path)" -ForegroundColor White
+        Write-Host "  Start Time:       $($process.StartTime)" -ForegroundColor White
+    }
+    catch {
+        Write-Host ""
+        Write-Host "⚠ Warning: Process $pid not found (may have already exited)" -ForegroundColor Yellow
+    }
+
+    $pipe.Close()
+
+    Write-Host ""
+    Write-Host "Test completed successfully! 🎉" -ForegroundColor Green
+}
+catch {
+    Write-Host ""
+    Write-Host "❌ Error: $_" -ForegroundColor Red
+    Write-Host $_.Exception.ToString() -ForegroundColor Red
+    exit 1
+}
+finally {
+    if ($pipe) {
+        $pipe.Dispose()
+    }
+}

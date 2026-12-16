@@ -64,6 +64,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         void _indicateExitWithStatus(unsigned int status) noexcept;
         static std::wstring _formatStatus(uint32_t status);
         void _LastConPtyClientDisconnected() noexcept;
+        void _NotifyTerminalDashboard() noexcept;
 
         til::CoordType _rows = 120;
         til::CoordType _cols = 30;

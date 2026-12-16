@@ -475,6 +475,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         LOG_IF_FAILED(SetThreadDescription(_hOutputThread.get(), L"ConptyConnection Output Thread"));
 
+        // Terminal Dashboard Integration: Notify service of new session
+        _NotifyTerminalDashboard();
+
         _transitionToState(ConnectionState::Connected);
     }
     catch (...)
@@ -895,4 +898,77 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         co_await winrt::resume_background(); // move to background
         connection.reset(); // explicitly destruct
     }
+
+    // Function Description:
+    // - Notifies Terminal Dashboard Service that a new ConPTY session was created.
+    // - This is a best-effort, fire-and-forget notification that fails silently if the
+    //   service is not running. Used for external terminal management tools.
+    // - Message format:
+    //     uint32_t version (1)
+    //     uint32_t processId
+    //     GUID sessionId
+    //     uint32_t commandlineLength (including null terminator)
+    //     wchar_t commandline[] (null-terminated UTF-16)
+    // Arguments:
+    // - None (uses member variables: _piClient, _sessionId, _commandline)
+    void ConptyConnection::_NotifyTerminalDashboard() noexcept
+    try
+    {
+        // Only notify for fresh connections, not handoffs from defterm
+        if (_startupInfo.title.size() > 0)
+        {
+            // This is a handoff connection - skip notification
+            return;
+        }
+
+        // Open pipe with short timeout - fail fast if service not running
+        wil::unique_hfile pipe{ CreateFileW(
+            L"\\\\.\\pipe\\TerminalDashboard",
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr) };
+
+        if (!pipe)
+        {
+            // Service not running - this is expected and normal
+            return;
+        }
+
+        // Build notification message
+        const auto cmdline = _commandline.c_str();
+        const auto cmdlineLen = static_cast<uint32_t>(_commandline.size());
+        const auto messageSize = sizeof(uint32_t) * 3 + sizeof(GUID) + (cmdlineLen + 1) * sizeof(wchar_t);
+
+        std::vector<uint8_t> buffer(messageSize);
+        auto ptr = buffer.data();
+
+        // Version (1)
+        *reinterpret_cast<uint32_t*>(ptr) = 1;
+        ptr += sizeof(uint32_t);
+
+        // Process ID
+        *reinterpret_cast<uint32_t*>(ptr) = _piClient.dwProcessId;
+        ptr += sizeof(uint32_t);
+
+        // Session GUID
+        *reinterpret_cast<GUID*>(ptr) = _sessionId;
+        ptr += sizeof(GUID);
+
+        // Commandline length (including null terminator)
+        *reinterpret_cast<uint32_t*>(ptr) = cmdlineLen + 1;
+        ptr += sizeof(uint32_t);
+
+        // Commandline string (null-terminated UTF-16)
+        memcpy(ptr, cmdline, (cmdlineLen + 1) * sizeof(wchar_t));
+
+        // Send notification (fire-and-forget, no error checking)
+        DWORD written;
+        WriteFile(pipe.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &written, nullptr);
+
+        // Success or failure doesn't matter - best effort only
+    }
+    CATCH_LOG(); // Log failures but don't propagate exceptions
 }
