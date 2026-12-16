@@ -32,8 +32,8 @@ try {
     Write-Host "  Protocol Version: $version" -ForegroundColor White
 
     # Read PID
-    $pid = $reader.ReadUInt32()
-    Write-Host "  Process ID:       $pid" -ForegroundColor White
+    $processId = $reader.ReadUInt32()
+    Write-Host "  Process ID:       $processId" -ForegroundColor White
 
     # Read session GUID
     $guidBytes = $reader.ReadBytes(16)
@@ -54,7 +54,7 @@ try {
 
     # Verify process exists
     try {
-        $process = Get-Process -Id $pid -ErrorAction Stop
+        $process = Get-Process -Id $processId -ErrorAction Stop
         Write-Host ""
         Write-Host "Process verification:" -ForegroundColor Cyan
         Write-Host "  Name:             $($process.ProcessName)" -ForegroundColor White
@@ -63,7 +63,7 @@ try {
     }
     catch {
         Write-Host ""
-        Write-Host "⚠ Warning: Process $pid not found (may have already exited)" -ForegroundColor Yellow
+        Write-Host "⚠ Warning: Process $processId not found (may have already exited)" -ForegroundColor Yellow
     }
 
     $pipe.Close()
