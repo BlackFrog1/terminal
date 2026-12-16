@@ -1,7 +1,7 @@
 # Terminal Dashboard Integration - Phase 1 Design
 
-**Date:** June 22, 2026  
-**Status:** Proof of Concept  
+**Date:** June 22, 2026
+**Status:** Proof of Concept
 **Branch:** `terminal-dashboard-conpty-hook`
 
 ## Overview
@@ -126,7 +126,7 @@ void ConptyConnection::_NotifyTerminalDashboard() noexcept
         const auto cmdline = _commandline.c_str();
         const auto cmdlineLen = static_cast<uint32_t>(_commandline.size());
         const auto messageSize = sizeof(uint32_t) * 3 + sizeof(GUID) + (cmdlineLen + 1) * sizeof(wchar_t);
-        
+
         std::vector<uint8_t> buffer(messageSize);
         auto ptr = buffer.data();
 
@@ -152,7 +152,7 @@ void ConptyConnection::_NotifyTerminalDashboard() noexcept
         // Send notification (fire-and-forget)
         DWORD written;
         WriteFile(pipe.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &written, nullptr);
-        
+
         // No error checking - best effort only
     }
     CATCH_LOG(); // Log failures but don't propagate
@@ -168,9 +168,9 @@ Add private method declaration:
 ```cpp
 private:
     // ... existing private methods ...
-    
+
     void _NotifyTerminalDashboard() noexcept;
-    
+
     // ... existing private members ...
 ```
 
@@ -221,13 +221,13 @@ namespace TerminalDashboard.Service.WindowsTerminalIntegration
                         outBufferSize: 0);
 
                     _logger.LogDebug("Waiting for Windows Terminal connection...");
-                    
+
                     await pipeServer.WaitForConnectionAsync(stoppingToken);
-                    
+
                     _logger.LogDebug("Windows Terminal connected, reading notification...");
 
                     var notification = await ReadNotificationAsync(pipeServer, stoppingToken);
-                    
+
                     if (notification != null)
                     {
                         _logger.LogInformation(
@@ -258,7 +258,7 @@ namespace TerminalDashboard.Service.WindowsTerminalIntegration
         }
 
         private async Task<WTSessionNotification?> ReadNotificationAsync(
-            NamedPipeServerStream pipe, 
+            NamedPipeServerStream pipe,
             CancellationToken ct)
         {
             try
@@ -331,10 +331,10 @@ namespace TerminalDashboard.Service.WindowsTerminalIntegration
        [System.IO.Pipes.PipeDirection]::In,
        1,
        [System.IO.Pipes.PipeTransmissionMode]::Message)
-   
+
    Write-Host "Waiting for notification..."
    $pipe.WaitForConnection()
-   
+
    $reader = New-Object System.IO.BinaryReader($pipe)
    $version = $reader.ReadUInt32()
    $pid = $reader.ReadUInt32()
@@ -343,12 +343,12 @@ namespace TerminalDashboard.Service.WindowsTerminalIntegration
    $cmdLen = $reader.ReadUInt32()
    $cmdBytes = $reader.ReadBytes($cmdLen * 2)
    $cmdline = [System.Text.Encoding]::Unicode.GetString($cmdBytes).TrimEnd("`0")
-   
+
    Write-Host "Version: $version"
    Write-Host "PID: $pid"
    Write-Host "Session: $sessionId"
    Write-Host "Command: $cmdline"
-   
+
    $pipe.Close()
    ```
 
@@ -356,10 +356,10 @@ namespace TerminalDashboard.Service.WindowsTerminalIntegration
    ```powershell
    # Terminal 1: Start listener
    .\TestListener.ps1
-   
+
    # Terminal 2: Launch forked WT
    .\bin\x64\Debug\WindowsTerminal.exe
-   
+
    # Expected: Listener receives notification
    ```
 
