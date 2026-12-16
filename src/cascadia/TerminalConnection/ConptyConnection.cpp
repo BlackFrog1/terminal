@@ -903,14 +903,16 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     // - Notifies Terminal Dashboard Service that a new ConPTY session was created.
     // - This is a best-effort, fire-and-forget notification that fails silently if the
     //   service is not running. Used for external terminal management tools.
-    // - Message format:
-    //     uint32_t version (1)
+    // - Message format (Phase 2):
+    //     uint32_t version (2)
     //     uint32_t processId
     //     GUID sessionId
     //     uint32_t commandlineLength (including null terminator)
+    //     uint64_t conptyHandle (duplicated to service, 0 if failed)
+    //     uint64_t pipeHandle (duplicated to service, 0 if failed)
     //     wchar_t commandline[] (null-terminated UTF-16)
     // Arguments:
-    // - None (uses member variables: _piClient, _sessionId, _commandline)
+    // - None (uses member variables: _piClient, _sessionId, _commandline, _hPC, _pipe)
     void ConptyConnection::_NotifyTerminalDashboard() noexcept
     try
     {
@@ -937,16 +939,62 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             return;
         }
 
-        // Build notification message
+        // Phase 2: Discover service PID and duplicate handles
+        uint64_t dupConPtyHandle = 0;
+        uint64_t dupPipeHandle = 0;
+
+        // Get the PID of the process on the other end of the pipe
+        ULONG servicePid = 0;
+        if (GetNamedPipeServerProcessId(pipe.get(), &servicePid))
+        {
+            // Open service process for handle duplication
+            wil::unique_handle hServiceProcess{ OpenProcess(
+                PROCESS_DUP_HANDLE,
+                FALSE,
+                servicePid) };
+
+            if (hServiceProcess)
+            {
+                // Duplicate ConPTY handle to service process
+                HANDLE hDupConPTY = nullptr;
+                if (DuplicateHandle(
+                        GetCurrentProcess(),
+                        _hPC.get(),
+                        hServiceProcess.get(),
+                        &hDupConPTY,
+                        0,
+                        FALSE,
+                        DUPLICATE_SAME_ACCESS))
+                {
+                    dupConPtyHandle = reinterpret_cast<uint64_t>(hDupConPTY);
+                }
+
+                // Duplicate pipe handle to service process
+                HANDLE hDupPipe = nullptr;
+                if (DuplicateHandle(
+                        GetCurrentProcess(),
+                        _pipe.get(),
+                        hServiceProcess.get(),
+                        &hDupPipe,
+                        0,
+                        FALSE,
+                        DUPLICATE_SAME_ACCESS))
+                {
+                    dupPipeHandle = reinterpret_cast<uint64_t>(hDupPipe);
+                }
+            }
+        }
+
+        // Build notification message (Phase 2 format)
         const auto cmdline = _commandline.c_str();
         const auto cmdlineLen = static_cast<uint32_t>(_commandline.size());
-        const auto messageSize = sizeof(uint32_t) * 3 + sizeof(GUID) + (cmdlineLen + 1) * sizeof(wchar_t);
+        const auto messageSize = sizeof(uint32_t) * 3 + sizeof(GUID) + sizeof(uint64_t) * 2 + (cmdlineLen + 1) * sizeof(wchar_t);
 
         std::vector<uint8_t> buffer(messageSize);
         auto ptr = buffer.data();
 
-        // Version (1)
-        *reinterpret_cast<uint32_t*>(ptr) = 1;
+        // Version (2 - Phase 2 with handles)
+        *reinterpret_cast<uint32_t*>(ptr) = 2;
         ptr += sizeof(uint32_t);
 
         // Process ID
@@ -961,6 +1009,14 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         *reinterpret_cast<uint32_t*>(ptr) = cmdlineLen + 1;
         ptr += sizeof(uint32_t);
 
+        // Phase 2: ConPTY handle (duplicated to service)
+        *reinterpret_cast<uint64_t*>(ptr) = dupConPtyHandle;
+        ptr += sizeof(uint64_t);
+
+        // Phase 2: Pipe handle (duplicated to service)
+        *reinterpret_cast<uint64_t*>(ptr) = dupPipeHandle;
+        ptr += sizeof(uint64_t);
+
         // Commandline string (null-terminated UTF-16)
         memcpy(ptr, cmdline, (cmdlineLen + 1) * sizeof(wchar_t));
 
@@ -969,6 +1025,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         WriteFile(pipe.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &written, nullptr);
 
         // Success or failure doesn't matter - best effort only
+        // Note: If handle duplication failed, handles will be 0 in message
     }
     CATCH_LOG(); // Log failures but don't propagate exceptions
 }

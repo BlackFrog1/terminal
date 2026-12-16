@@ -44,6 +44,21 @@ try {
     $cmdLen = $reader.ReadUInt32()
     Write-Host "  Commandline Len:  $cmdLen chars" -ForegroundColor White
 
+    # Phase 2: Read handle values (if version 2)
+    if ($version -ge 2) {
+        $conptyHandle = $reader.ReadUInt64()
+        $pipeHandle = $reader.ReadUInt64()
+        Write-Host "  ConPTY Handle:    0x$($conptyHandle.ToString('X16'))" -ForegroundColor Cyan
+        Write-Host "  Pipe Handle:      0x$($pipeHandle.ToString('X16'))" -ForegroundColor Cyan
+
+        if ($conptyHandle -eq 0 -or $pipeHandle -eq 0) {
+            Write-Host "  ⚠ Warning: Handle duplication failed!" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "  ✓ Handles duplicated successfully!" -ForegroundColor Green
+        }
+    }
+
     # Read commandline string (UTF-16LE)
     $cmdBytes = $reader.ReadBytes($cmdLen * 2)
     $cmdline = [System.Text.Encoding]::Unicode.GetString($cmdBytes).TrimEnd("`0")
